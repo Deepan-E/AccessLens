@@ -1,7 +1,9 @@
 """Simulated enterprise API (runs on port 8001)."""
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, status 
 from pydantic import BaseModel, Field
 
+from enterprise.dependencies import get_current_employee      
+from enterprise.permissions import get_effective_permissions 
 from enterprise.tokens import create_access_token
 from shared.config import ENTERPRISE_DB, JWT_EXPIRY_MINUTES
 from shared.db import get_connection
@@ -52,6 +54,19 @@ def login(data: LoginRequest):
 
     stored_hash = employee["password_hash"] if employee else _DUMMY_HASH
     password_ok = verify_password(data.password, stored_hash)
+
+
+
+@app.get("/auth/me")
+def read_current_employee(current: dict = Depends(get_current_employee)):
+    """Return the logged-in employee and their current effective permissions."""
+    return {
+        "employee_id": current["employee_id"],
+        "full_name": current["full_name"],
+        "email": current["email"],
+        "department": current["department"],
+        "permissions": sorted(get_effective_permissions(current["employee_id"])),
+    }
 
     if employee is None or not password_ok:
         raise HTTPException(
