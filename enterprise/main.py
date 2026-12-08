@@ -3,7 +3,7 @@ from fastapi import Depends, FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
 
 from enterprise.dependencies import get_current_employee, require_permission
-from enterprise.permissions import get_effective_permissions
+from enterprise.permissions import get_effective_permissions, has_permission
 from enterprise.tokens import create_access_token
 from shared.config import ENTERPRISE_DB, JWT_EXPIRY_MINUTES
 from shared.db import get_connection
@@ -123,3 +123,86 @@ def hr_employee_list(
         "ORDER BY e.employee_id"
     )
     return {"requested_by": current["full_name"], "employees": rows}
+
+
+
+def execute_update(sql: str, params: tuple = ()) -> int:
+    """Run one parameterized write and commit it. Returns rows changed."""
+    conn = get_connection(ENTERPRISE_DB)
+    try:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(sql, params)
+            conn.commit()
+            return cursor.rowcount
+        finally:
+            cursor.close()
+    finally:
+        conn.close()
+
+
+@app.get("/tasks/my")
+def my_tasks(current: dict = Depends(get_current_employee)):
+    """List the logged-in employee's tasks, marking tasks they can no longer do."""
+    permissions = get_effective_permissions(current["employee_id"])
+    rows = fetch_all(
+        "SELECT t.task_code, t.title, t.status, t.priority, t.deadline, "
+        "p.code AS required_permission "
+        "FROM tasks t JOIN permissions p "
+        "ON t.required_permission_id = p.permission_id "
+        "WHERE t.owner_id = %s ORDER BY t.deadline",
+        (current["employee_id"],),
+    )
+    for row in rows:
+        row["is_blocked"] = (
+            row["status"] != "completed"
+            and row["required_permission"] not in permissions
+        )
+    return {"employee": current["full_name"], "tasks": rows}
+
+
+@app.post("/tasks/{task_code}/complete")
+def complete_task(
+    task_code: str,
+    dry_run: bool = True,
+    current: dict = Depends(get_current_employee),
+):
+    """Complete a task. Dry run (default) checks authorization but changes nothing."""
+    rows = fetch_all(
+        "SELECT t.task_id, t.task_code, t.title, t.owner_id, t.status, "
+        "p.code AS required_permission "
+        "FROM tasks t JOIN permissions p "
+        "ON t.required_permission_id = p.permission_id "
+        "WHERE t.task_code = %s",
+        (task_code,),
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task = rows[0]
+
+    if task["owner_id"] != current["employee_id"]:
+        raise HTTPException(status_code=403, detail="You are not the owner of this task")
+    if task["status"] == "completed":
+        raise HTTPException(status_code=409, detail="Task is already completed")
+    if not has_permission(current["employee_id"], task["required_permission"]):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Missing required permission: {task['required_permission']}",
+        )
+
+    if dry_run:
+        return {
+            "task_code": task["task_code"],
+            "dry_run": True,
+            "authorized": True,
+            "message": "Authorized. No changes were made (dry run).",
+        }
+
+    changed = execute_update(
+        "UPDATE tasks SET status = 'completed' "
+        "WHERE task_id = %s AND owner_id = %s AND status <> 'completed'",
+        (task["task_id"], current["employee_id"]),
+    )
+    if changed != 1:
+        raise HTTPException(status_code=409, detail="Task could not be completed")
+    return {"task_code": task["task_code"], "dry_run": False, "status": "completed"}
