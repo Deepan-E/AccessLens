@@ -1,7 +1,9 @@
 """Simulated enterprise API (runs on port 8001)."""
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
 
+from enterprise.dependencies import get_current_employee, require_permission
+from enterprise.permissions import get_effective_permissions
 from enterprise.tokens import create_access_token
 from shared.config import ENTERPRISE_DB, JWT_EXPIRY_MINUTES
 from shared.db import get_connection
@@ -27,22 +29,28 @@ class LoginResponse(BaseModel):
     full_name: str
 
 
-def find_employee_by_email(email: str) -> dict | None:
-    """Fetch one employee record by email using a parameterized query."""
+def fetch_all(sql: str, params: tuple = ()) -> list[dict]:
+    """Run a read-only parameterized query and return rows as dictionaries."""
     conn = get_connection(ENTERPRISE_DB)
     try:
         cursor = conn.cursor(dictionary=True)
         try:
-            cursor.execute(
-                "SELECT employee_id, full_name, password_hash, status "
-                "FROM employees WHERE email = %s",
-                (email,),
-            )
-            return cursor.fetchone()
+            cursor.execute(sql, params)
+            return cursor.fetchall()
         finally:
             cursor.close()
     finally:
         conn.close()
+
+
+def find_employee_by_email(email: str) -> dict | None:
+    """Fetch one employee record by email using a parameterized query."""
+    rows = fetch_all(
+        "SELECT employee_id, full_name, password_hash, status "
+        "FROM employees WHERE email = %s",
+        (email,),
+    )
+    return rows[0] if rows else None
 
 
 @app.post("/auth/login", response_model=LoginResponse)
@@ -73,3 +81,45 @@ def login(data: LoginRequest):
         employee_id=employee["employee_id"],
         full_name=employee["full_name"],
     )
+
+
+@app.get("/auth/me")
+def read_current_employee(current: dict = Depends(get_current_employee)):
+    """Return the logged-in employee and their current effective permissions."""
+    return {
+        "employee_id": current["employee_id"],
+        "full_name": current["full_name"],
+        "email": current["email"],
+        "department": current["department"],
+        "permissions": sorted(get_effective_permissions(current["employee_id"])),
+    }
+
+
+@app.get("/finance/report-summary")
+def finance_report_summary(
+    current: dict = Depends(require_permission("finance.report.view")),
+):
+    """Read-only: number of finance-related tasks grouped by status."""
+    rows = fetch_all(
+        "SELECT t.status, COUNT(*) AS task_count "
+        "FROM tasks t JOIN permissions p "
+        "ON t.required_permission_id = p.permission_id "
+        "WHERE p.code IN ('invoice.create','invoice.approve',"
+        "'payment.create','payment.approve') "
+        "GROUP BY t.status"
+    )
+    return {"requested_by": current["full_name"], "tasks_by_status": rows}
+
+
+@app.get("/hr/employees")
+def hr_employee_list(
+    current: dict = Depends(require_permission("hr.records.view")),
+):
+    """Read-only: basic employee records (never includes password hashes)."""
+    rows = fetch_all(
+        "SELECT e.emp_code, e.full_name, d.name AS department, e.status "
+        "FROM employees e JOIN departments d "
+        "ON e.department_id = d.department_id "
+        "ORDER BY e.employee_id"
+    )
+    return {"requested_by": current["full_name"], "employees": rows}
