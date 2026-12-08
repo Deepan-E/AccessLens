@@ -97,3 +97,15 @@ def build_comparison(before: Snapshot, after: Snapshot) -> list:
             "retained": sorted(code[p] for p in a & b),
         })
     return rows
+
+
+def changed_employee_ids(before: Snapshot, after: Snapshot) -> list:
+    """IDs of employees whose permissions, department or status differ after the change."""
+    changed = []
+    for emp_id, emp in before.employees.items():
+        new = after.employees[emp_id]
+        if (effective_permissions(before, emp_id) != effective_permissions(after, emp_id)
+                or emp["department_id"] != new["department_id"]
+                or emp["status"] != new["status"]):
+            changed.append(emp_id)
+    return changed
