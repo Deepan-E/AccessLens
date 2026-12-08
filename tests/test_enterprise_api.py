@@ -134,3 +134,4 @@ def test_non_owner_cannot_complete_task():
 def test_unknown_task_returns_404():
     headers = auth_headers("arun.kumar@example.test")
     assert client.post("/tasks/T-9999/complete", headers=headers).status_code == 404
+
