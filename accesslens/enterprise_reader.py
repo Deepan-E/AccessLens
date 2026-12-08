@@ -9,7 +9,7 @@ from shared.db import get_connection
 class Snapshot:
     """In-memory copy of the enterprise access model (plain dicts and sets)."""
 
-    employees: dict   # employee_id -> {emp_code, full_name, department_id, status}
+    employees: dict   # employee_id -> {emp_code, full_name, department_id, status, max_open_tasks}
     departments: dict  # department_id -> name
     roles: dict  # role_id -> name
     permissions: dict  # permission_id -> code
@@ -35,7 +35,7 @@ def load_snapshot() -> Snapshot:
             employees = {
                 r["employee_id"]: r
                 for r in _rows(cur, "SELECT employee_id, emp_code, full_name, "
-                                    "department_id, status FROM employees")
+                                    "department_id, status, max_open_tasks FROM employees")
             }
             departments = {r["department_id"]: r["name"]
                            for r in _rows(cur, "SELECT department_id, name FROM departments")}

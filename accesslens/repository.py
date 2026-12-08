@@ -1,6 +1,7 @@
 """Reads and writes accesslens_db (change requests, operations, findings, audit log)."""
 import json
 
+from accesslens.handover import TOP_N
 from shared.config import ACCESSLENS_DB
 from shared.db import get_connection
 
@@ -64,8 +65,11 @@ def get_operations(change_id: int) -> list:
         conn.close()
 
 
-def save_analysis(change_id: int, findings: list, actor_id: int) -> None:
-    """Replace stored findings, mark the request 'analyzed', and write an audit entry."""
+def save_analysis(change_id: int, findings: list, actor_id: int,
+                  impacts: list | None = None, handovers: list | None = None) -> None:
+    """Replace stored results, mark the request 'analyzed', and write an audit entry.
+
+    Everything is saved in ONE transaction: all of it is stored, or none of it."""
     conn = get_connection(ACCESSLENS_DB)
     try:
         cur = conn.cursor()
@@ -78,13 +82,37 @@ def save_analysis(change_id: int, findings: list, actor_id: int) -> None:
                     "VALUES (%s,%s,%s,%s,%s,%s,%s)",
                     (change_id, f["category"], f["severity"], f["employee_id"],
                      f["permission_id"], f["explanation"], f["recommendation"]))
+            cur.execute("DELETE FROM impacted_tasks WHERE change_id = %s", (change_id,))
+            for i in impacts or []:
+                cur.execute(
+                    "INSERT INTO impacted_tasks (change_id, task_id, impact_type, depth, "
+                    "dependency_path, explanation) VALUES (%s,%s,%s,%s,%s,%s)",
+                    (change_id, i["task_id"], i["impact_type"], i["depth"],
+                     json.dumps(i["dependency_path"]), i["explanation"]))
+            cur.execute("DELETE FROM handover_recommendations WHERE change_id = %s",
+                        (change_id,))
+            for h in handovers or []:
+                if h["needs_admin_intervention"]:
+                    cur.execute(
+                        "INSERT INTO handover_recommendations (change_id, task_id, "
+                        "needs_admin_intervention, explanation) VALUES (%s,%s,TRUE,%s)",
+                        (change_id, h["task_id"], h["message"]))
+                for c in h["candidates"][:TOP_N]:
+                    cur.execute(
+                        "INSERT INTO handover_recommendations (change_id, task_id, "
+                        "candidate_employee_id, rank_no, score, explanation) "
+                        "VALUES (%s,%s,%s,%s,%s,%s)",
+                        (change_id, h["task_id"], c["employee_id"], c["rank"],
+                         c["score"], c["explanation"]))
             cur.execute("UPDATE change_requests SET status = 'analyzed' "
                         "WHERE change_id = %s", (change_id,))
             cur.execute(
                 "INSERT INTO audit_log (change_id, actor_employee_id, action, details) "
                 "VALUES (%s,%s,%s,%s)",
                 (change_id, actor_id, "analysis_completed",
-                 json.dumps({"findings": len(findings)})))
+                 json.dumps({"findings": len(findings),
+                             "impacted_tasks": len(impacts or []),
+                             "handover_tasks": len(handovers or [])})))
             conn.commit()
         except Exception:
             conn.rollback()
@@ -104,6 +132,37 @@ def get_findings(change_id: int) -> list:
                 "SELECT category, severity, employee_id, permission_id, explanation, "
                 "recommendation FROM analysis_findings WHERE change_id = %s "
                 "ORDER BY finding_id", (change_id,))
+            return cur.fetchall()
+        finally:
+            cur.close()
+    finally:
+        conn.close()
+
+
+def get_impacts(change_id: int) -> list:
+    conn = get_connection(ACCESSLENS_DB)
+    try:
+        cur = conn.cursor(dictionary=True)
+        try:
+            cur.execute(
+                "SELECT task_id, impact_type, depth, dependency_path, explanation "
+                "FROM impacted_tasks WHERE change_id = %s ORDER BY impact_id", (change_id,))
+            return cur.fetchall()
+        finally:
+            cur.close()
+    finally:
+        conn.close()
+
+
+def get_handovers(change_id: int) -> list:
+    conn = get_connection(ACCESSLENS_DB)
+    try:
+        cur = conn.cursor(dictionary=True)
+        try:
+            cur.execute(
+                "SELECT task_id, candidate_employee_id, rank_no, score, "
+                "needs_admin_intervention, explanation FROM handover_recommendations "
+                "WHERE change_id = %s ORDER BY recommendation_id", (change_id,))
             return cur.fetchall()
         finally:
             cur.close()
